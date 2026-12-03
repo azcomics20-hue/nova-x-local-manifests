@@ -1,206 +1,30 @@
-name: NOVA X KernelSU Next Compatibility Audit
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'local_manifest.xml'
-      - '.github/workflows/audit-kernelsu-next-compat.yml'
-
-permissions:
-  contents: read
-
-jobs:
-  audit:
-    name: Audit legacy KSU and KernelSU Next compatibility
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-
-    steps:
-      - name: Prepare audit workspace
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/audit-output"
-          echo "Audit only: this workflow does not modify the phone or create flashable images." \
-            > "$GITHUB_WORKSPACE/audit-output/README.txt"
-
-      - name: Fetch exact kernel baseline source
-        env:
-          KERNEL_COMMIT: e9581fe386f913f8c46725af25dba22891c25f4e
-        run: |
-          set -euo pipefail
-          git init kernel-src
-          git -C kernel-src remote add origin \
-            https://github.com/xiaomi-surya-devs/kernel_xiaomi_surya.git
-          git -C kernel-src fetch --depth=1 origin "$KERNEL_COMMIT"
-          git -C kernel-src checkout --detach FETCH_HEAD
-          git -C kernel-src rev-parse HEAD | tee audit-output/kernel-commit.txt
-
-      - name: Fetch KernelSU Next integration source
-        run: |
-          set -euo pipefail
-          git clone --depth=1 --branch next \
-            https://github.com/KernelSU-Next/KernelSU-Next.git \
-            kernelsu-next
-          git -C kernelsu-next rev-parse HEAD | tee audit-output/kernelsu-next-commit.txt
-          test -s kernelsu-next/kernel/setup.sh
-
-      - name: Audit current integration and manual hook points
+- name: Fetch KernelSU Next integration source
         shell: bash
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          import subprocess
+          set -Eeuo pipefail
 
-          root = Path("kernel-src")
-          out = Path("audit-output")
-          report = [
-              "# NOVA X KernelSU Next Compatibility Audit",
-              "",
-              "This is a read-only compatibility audit. It does not modify the kernel source,",
-              "does not integrate KernelSU Next, and does not create a boot or flashable image.",
-              "",
-          ]
+          echo "Fetching official KernelSU Next repository..."
 
-          def add(title, text=""):
-              report.append(f"## {title}")
-              if text:
-                  report.append(text)
-              report.append("")
+          rm -rf kernelsu-next
 
-          commit = subprocess.check_output(
-              ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
-          ).strip()
-          next_commit = subprocess.check_output(
-              ["git", "-C", "kernelsu-next", "rev-parse", "HEAD"], text=True
-          ).strip()
-          add("Source revisions", f"- Kernel: `{commit}`\n- KernelSU Next branch `next`: `{next_commit}`")
+          git clone \
+            --depth=1 \
+            --filter=blob:none \
+            https://github.com/KernelSU-Next/KernelSU-Next.git \
+            kernelsu-next
 
-          drivers_ksu = root / "drivers/kernelsu"
-          drivers_makefile = root / "drivers/Makefile"
-          drivers_kconfig = root / "drivers/Kconfig"
-          add(
-              "Existing KernelSU directory",
-              f"- `drivers/kernelsu` exists: **{drivers_ksu.exists()}**\n"
-              f"- It is a symlink: **{drivers_ksu.is_symlink()}**\n"
-              f"- It is a real directory: **{drivers_ksu.is_dir() and not drivers_ksu.is_symlink()}**"
-          )
+          echo "=== Repository revision ==="
 
-          make_text = drivers_makefile.read_text(errors="replace") if drivers_makefile.exists() else ""
-          kconfig_text = drivers_kconfig.read_text(errors="replace") if drivers_kconfig.exists() else ""
-          make_refs = [x.strip() for x in make_text.splitlines() if "kernelsu" in x.lower()]
-          kconfig_refs = [x.strip() for x in kconfig_text.splitlines() if "kernelsu" in x.lower()]
-          add(
-              "Current build-system references",
-              "**drivers/Makefile**:\n" + ("\n".join(f"- `{x}`" for x in make_refs) if make_refs else "- No KernelSU reference found")
-              + "\n\n**drivers/Kconfig**:\n"
-              + ("\n".join(f"- `{x}`" for x in kconfig_refs) if kconfig_refs else "- No KernelSU reference found")
-          )
+          git -C kernelsu-next rev-parse HEAD
 
-          defconfig = root / "arch/arm64/configs/surya_defconfig"
-          cfg = defconfig.read_text(errors="replace").splitlines() if defconfig.exists() else []
-          keys = [
-              "CONFIG_HAVE_KPROBES", "CONFIG_KPROBES", "CONFIG_KPROBE_EVENTS",
-              "CONFIG_KRETPROBES", "CONFIG_MODULES", "CONFIG_KSU",
-              "CONFIG_KSU_LSM_SECURITY_HOOKS", "CONFIG_KSU_KPROBES_KSUD",
-              "CONFIG_KSU_TAMPER_SYSCALL_TABLE", "CONFIG_KSU_KPROBE_HOOKS",
-          ]
-          cfg_rows = []
-          for key in keys:
-              found = next((x for x in cfg if x.startswith(key + "=") or x == f"# {key} is not set"), "not explicitly set")
-              cfg_rows.append(f"- `{key}`: `{found}`")
-          add("Device defconfig options", "\n".join(cfg_rows))
+          echo "=== Repository branch ==="
 
-          internal = drivers_ksu / "INTERNAL.md"
-          if internal.exists():
-              lines = internal.read_text(errors="replace").splitlines()
-              snippets = [x.strip() for x in lines if re.search(r"kprobe|syscall|legacy|CFI", x, re.I)]
-              add("Existing downstream KernelSU notes", "\n".join(f"- {x}" for x in snippets[:30]) or "No relevant notes found")
-          else:
-              add("Existing downstream KernelSU notes", "No drivers/kernelsu/INTERNAL.md file found")
+          git -C kernelsu-next branch --show-current
 
-          # Verify only the source anchors; do not apply patches.
-          anchors = {
-              "fs/exec.c": [r"\bdo_execve\s*\(", r"do_execveat_common"],
-              "fs/open.c": [r"SYSCALL_DEFINE3\s*\(\s*faccessat", r"faccessat"],
-              "fs/read_write.c": [r"\bvfs_read\s*\(", r"SYSCALL_DEFINE3\s*\(\s*read"],
-              "fs/stat.c": [r"SYSCALL_DEFINE4\s*\(\s*newfstatat", r"SYSCALL_DEFINE2\s*\(\s*newlstat"],
-              "kernel/reboot.c": [r"SYSCALL_DEFINE4\s*\(\s*reboot"],
-          }
-          anchor_rows = []
-          for rel, patterns in anchors.items():
-              p = root / rel
-              text = p.read_text(errors="replace") if p.exists() else ""
-              matched = [pat for pat in patterns if re.search(pat, text)]
-              anchor_rows.append(
-                  f"- `{rel}`: " + ("candidate hook locations found: " + ", ".join(f'`{m}`' for m in matched) if matched else "**no candidate anchor found**")
-              )
-          add("KernelSU Next manual-hook source anchors (inspection only)", "\n".join(anchor_rows))
+          echo "=== Verify integration files ==="
 
-          # Find existing downstream KernelSU hooks that could overlap with the new hooks.
-          patterns = re.compile(
-              r"ksu_handle_execveat|ksu_handle_faccessat|ksu_handle_sys_read|"
-              r"ksu_handle_stat|ksu_handle_sys_reboot|security_bprm_check|"
-              r"security_file_permission|security_task_fix_setuid|security_inode_rename"
-          )
-          hits = []
-          for base in (root / "fs", root / "kernel", root / "security", root / "drivers/kernelsu"):
-              if not base.exists():
-                  continue
-              for p in base.rglob("*"):
-                  if p.suffix not in {".c", ".h"} or not p.is_file():
-                      continue
-                  try:
-                      lines = p.read_text(errors="replace").splitlines()
-                  except OSError:
-                      continue
-                  for idx, line in enumerate(lines, 1):
-                      if patterns.search(line):
-                          hits.append(f"- `{p.relative_to(root)}:{idx}`: `{line.strip()[:180]}`")
-                          if len(hits) >= 80:
-                              break
-                  if len(hits) >= 80:
-                      break
-          add("Existing downstream hook references", "\n".join(hits) if hits else "No matching hook references found in scanned C/H files")
+          test -s kernelsu-next/kernel/setup.sh
 
-          next_setup = Path("kernelsu-next/kernel/setup.sh")
-          setup_text = next_setup.read_text(errors="replace") if next_setup.exists() else ""
-          setup_lines = [line.strip() for line in setup_text.splitlines() if "kernelsu" in line.lower() or "symlink" in line.lower()]
-          add("KernelSU Next setup script behavior", "\n".join(f"- `{x}`" for x in setup_lines[:25]) or "Could not read setup script")
+          test -d kernelsu-next/kernel
 
-          next_symbols = []
-          for p in (Path("kernelsu-next/kernel/Kconfig"), Path("kernelsu-next/kernel/Kconfig.kernelsu")):
-              if p.exists():
-                  for idx, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
-                      if re.search(r"config KSU|KPROBE|LSM", line, re.I):
-                          next_symbols.append(f"- `{p}:{idx}`: `{line.strip()}`")
-          add("KernelSU Next Kconfig symbols", "\n".join(next_symbols[:60]) if next_symbols else "No candidate Kconfig file/entries found at the inspected paths")
-
-          collision = drivers_ksu.is_dir() and not drivers_ksu.is_symlink()
-          if collision:
-              conclusion = (
-                  "**Migration must not run the upstream setup script directly on this tree yet.** "
-                  "The existing `drivers/kernelsu` is a real source directory, while the current "
-                  "KernelSU Next setup script expects to create a `drivers/kernelsu` symlink. "
-                  "The old implementation and its build references need a reviewed, reversible "
-                  "replacement plan first."
-              )
-          else:
-              conclusion = "No real-directory collision detected; still review hook overlap before integration."
-          add("Preliminary conclusion", conclusion)
-          report.append("No files in the kernel tree were edited by this audit.")
-
-          (out / "kernelsu-next-compatibility-report.md").write_text("\n".join(report) + "\n")
-          print("\n".join(report))
-          PY
-
-      - name: Upload compatibility report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: NOVA-X-KernelSU-Next-Compatibility-Audit
-          path: audit-output/
-          if-no-files-found: warn
-          retention-days: 7
+          echo "KernelSU Next source fetched successfully."
