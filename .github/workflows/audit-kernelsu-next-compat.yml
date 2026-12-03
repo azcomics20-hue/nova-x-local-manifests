@@ -3,28 +3,33 @@
         run: |
           set -Eeuo pipefail
 
-          echo "Fetching official KernelSU Next repository..."
+          REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
 
-          rm -rf kernelsu-next
+          echo "Checking official legacy branch..."
+
+          git ls-remote --exit-code --heads \
+            "$REPO" refs/heads/legacy
+
+          echo "Cloning KernelSU Next Legacy..."
 
           git clone \
             --depth=1 \
-            --filter=blob:none \
-            https://github.com/KernelSU-Next/KernelSU-Next.git \
+            --single-branch \
+            --branch legacy \
+            "$REPO" \
             kernelsu-next
 
-          echo "=== Repository revision ==="
-
-          git -C kernelsu-next rev-parse HEAD
-
-          echo "=== Repository branch ==="
-
-          git -C kernelsu-next branch --show-current
-
-          echo "=== Verify integration files ==="
+          echo "Checking source files..."
 
           test -s kernelsu-next/kernel/setup.sh
 
+          echo "KernelSU Next Legacy revision:"
+
+          git -C kernelsu-next rev-parse HEAD \
+            | tee audit-output/kernelsu-next-commit.txt
+
+          echo "Checking integration directory..."
+
           test -d kernelsu-next/kernel
 
-          echo "KernelSU Next source fetched successfully."
+          echo "SUCCESS: KernelSU Next Legacy source fetched."
