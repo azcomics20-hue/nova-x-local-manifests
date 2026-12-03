@@ -1,0 +1,108 @@
+name: NOVA X Remote Source Validator
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-remote-branches:
+    name: Check remote repositories and branches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout manifest repository
+        uses: actions/checkout@v4
+
+      - name: Verify every remote project and branch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("local_manifest.xml")
+          if not manifest.is_file():
+              sys.exit("ERROR: local_manifest.xml was not found")
+
+          try:
+              root = ET.parse(manifest).getroot()
+          except ET.ParseError as exc:
+              sys.exit(f"ERROR: Invalid XML: {exc}")
+
+          if root.tag != "manifest":
+              sys.exit("ERROR: Root element must be <manifest>")
+
+          remotes = {
+              item.get("name"): item.get("fetch", "").rstrip("/")
+              for item in root.findall("remote")
+          }
+
+          projects = root.findall("project")
+          if not projects:
+              sys.exit("ERROR: No <project> entries found")
+
+          failed = []
+          seen_paths = set()
+
+          for project in projects:
+              name = project.get("name")
+              path = project.get("path")
+              remote_name = project.get("remote")
+              revision = project.get("revision")
+
+              if not all((name, path, remote_name, revision)):
+                  failed.append(
+                      f"Missing name/path/remote/revision: "
+                      f"{ET.tostring(project, encoding='unicode')}"
+                  )
+                  continue
+
+              if path in seen_paths:
+                  failed.append(f"Duplicate checkout path: {path}")
+                  continue
+
+              seen_paths.add(path)
+
+              base = remotes.get(remote_name)
+              if not base:
+                  failed.append(
+                      f"Unknown or empty remote '{remote_name}' for {name}"
+                  )
+                  continue
+
+              url = f"{base}/{name}.git"
+              ref = f"refs/heads/{revision}"
+
+              result = subprocess.run(
+                  ["git", "ls-remote", "--heads", url, ref],
+                  text=True,
+                  capture_output=True,
+              )
+
+              if result.returncode != 0 or not result.stdout.strip():
+                  detail = result.stderr.strip() or "branch not found"
+                  failed.append(
+                      f"{name}: branch '{revision}' not verified "
+                      f"at {url} ({detail})"
+                  )
+              else:
+                  print(f"OK: {name} [{revision}]")
+
+          if failed:
+              print("\nFAILED remote checks:")
+              for item in failed:
+                  print(f" - {item}")
+              sys.exit(1)
+
+          print(
+              f"\nSUCCESS: all {len(projects)} manifest projects "
+              "have reachable branches."
+          )
+          PY
