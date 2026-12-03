@@ -1,0 +1,189 @@
+name: NOVA X KernelSU Next Legacy Compatibility Audit
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/audit-kernelsu-legacy-compat.yml"
+      - "local_manifest.xml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit POCO X3 NFC against pinned KSUNext Legacy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Prepare report directory
+        run: mkdir -p audit-output
+
+      - name: Fetch NOVA X kernel development branch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 --single-branch \
+            --branch nova-x-kernelsu-next \
+            https://github.com/azcomics20-hue/kernel_xiaomi_surya_nova.git \
+            kernel-src
+          git -C kernel-src rev-parse HEAD | tee audit-output/kernel-commit.txt
+
+      - name: Fetch pinned KernelSU Next Legacy tag
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 --single-branch \
+            --branch v3.4.0-legacy \
+            https://github.com/KernelSU-Next/KernelSU-Next.git \
+            kernelsu-next
+          git -C kernelsu-next rev-parse HEAD | tee audit-output/kernelsu-next-legacy-commit.txt
+          git -C kernelsu-next describe --tags --exact-match HEAD \
+            | tee audit-output/kernelsu-next-legacy-tag.txt
+          test -s kernelsu-next/kernel/setup.sh
+          test -s kernelsu-next/kernel/Kconfig
+
+      - name: Generate read-only compatibility report
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+
+          K = Path("kernel-src")
+          N = Path("kernelsu-next")
+          O = Path("audit-output")
+          out = [
+              "# NOVA X — KernelSU Next Legacy compatibility audit",
+              "",
+              "Read-only audit. No kernel source, Kconfig, Makefile, defconfig, or boot image was modified.",
+              "",
+          ]
+
+          def section(title):
+              out.extend([f"## {title}", ""])
+
+          def add(text=""):
+              out.append(text)
+
+          def git_value(repo, *args):
+              return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+          section("Pinned revisions")
+          add(f"- Kernel commit: `{git_value(K, 'rev-parse', 'HEAD')}`")
+          add(f"- KernelSU Next commit: `{git_value(N, 'rev-parse', 'HEAD')}`")
+          add(f"- KernelSU Next tag: `{git_value(N, 'describe', '--tags', '--exact-match', 'HEAD')}`")
+
+          section("Existing downstream KernelSU layout")
+          old = K / "drivers/kernelsu"
+          add(f"- `drivers/kernelsu` exists: `{old.exists()}`")
+          add(f"- `drivers/kernelsu` is symlink: `{old.is_symlink()}`")
+          add(f"- `drivers/kernelsu` is real directory: `{old.is_dir() and not old.is_symlink()}`")
+
+          for rel in ["drivers/Makefile", "drivers/Kconfig"]:
+              p = K / rel
+              add(f"### `{rel}`")
+              if not p.exists():
+                  add("- File not found")
+                  continue
+              matches = []
+              for num, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                  if "kernelsu" in line.lower() or "config_ksu" in line.lower():
+                      matches.append(f"- L{num}: `{line.strip()}`")
+              add("\n".join(matches) if matches else "- No KernelSU references found")
+              add()
+
+          section("Kernel defconfig values")
+          cfg = K / "arch/arm64/configs/surya_defconfig"
+          keys = [
+              "CONFIG_HAVE_KPROBES", "CONFIG_KPROBES", "CONFIG_KPROBE_EVENTS",
+              "CONFIG_KRETPROBES", "CONFIG_HAVE_SYSCALL_TRACEPOINTS", "CONFIG_MODULES",
+              "CONFIG_EXT4_FS", "CONFIG_KSU", "CONFIG_KSU_LSM_SECURITY_HOOKS",
+              "CONFIG_KSU_TAMPER_SYSCALL_TABLE",
+          ]
+          lines = cfg.read_text(errors="replace").splitlines() if cfg.exists() else []
+          for key in keys:
+              value = next((x.strip() for x in lines if x.startswith(key + "=") or x.strip() == f"# {key} is not set"), "not explicitly set")
+              add(f"- `{key}`: `{value}`")
+
+          section("Legacy KernelSU Next Kconfig hook mode")
+          nk = N / "kernel/Kconfig"
+          if nk.exists():
+              for num, line in enumerate(nk.read_text(errors="replace").splitlines(), 1):
+                  if re.search(r"config KSU|KSU_MANUAL_HOOK|KSU_KPROBES_HOOK|KSU_SYSCALL_TABLE_HOOK|depends on|default y if", line):
+                      add(f"- L{num}: `{line.strip()}`")
+          else:
+              add("- `kernel/Kconfig` not found")
+
+          section("Manual hook handler definitions in the pinned Legacy source")
+          handler_patterns = [
+              "ksu_handle_execveat", "ksu_handle_faccessat", "ksu_handle_sys_read",
+              "ksu_handle_stat", "ksu_handle_sys_reboot",
+          ]
+          for symbol in handler_patterns:
+              res = subprocess.run(
+                  ["git", "-C", str(N), "grep", "-n", "-w", symbol, "HEAD", "--", "kernel"],
+                  text=True, capture_output=True
+              )
+              hits = res.stdout.strip().splitlines() if res.returncode == 0 else []
+              add(f"### `{symbol}`")
+              if hits:
+                  for hit in hits[:20]:
+                      add(f"- `{hit}`")
+              else:
+                  add("- No match found under `kernel/` in this pinned tag")
+              add()
+
+          section("Kernel source hook anchors")
+          anchors = {
+              "fs/exec.c": [r"^\s*int do_execve\(", r"^\s*static int compat_do_execve\("],
+              "fs/open.c": [r"SYSCALL_DEFINE3\(faccessat"],
+              "fs/read_write.c": [r"SYSCALL_DEFINE3\(read", r"ssize_t vfs_read\("],
+              "fs/stat.c": [r"SYSCALL_DEFINE4\(newfstatat", r"SYSCALL_DEFINE2\(newlstat"],
+              "kernel/reboot.c": [r"SYSCALL_DEFINE4\(reboot"],
+          }
+          for rel, pats in anchors.items():
+              p = K / rel
+              add(f"### `{rel}`")
+              if not p.exists():
+                  add("- File not found")
+                  continue
+              found = []
+              for num, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                  if any(re.search(pat, line) for pat in pats):
+                      found.append(f"- L{num}: `{line.strip()}`")
+              add("\n".join(found) if found else "- No configured anchor matched")
+              add()
+
+          section("Legacy setup script behavior")
+          script = N / "kernel/setup.sh"
+          if script.exists():
+              for num, line in enumerate(script.read_text(errors="replace").splitlines(), 1):
+                  if any(x in line for x in ["DRIVER_DIR", "ln -sf", "DRIVER_MAKEFILE", "DRIVER_KCONFIG", "sed -i", "obj-$(CONFIG_KSU)"]):
+                      add(f"- L{num}: `{line.strip()}`")
+          else:
+              add("- setup.sh not found")
+
+          section("Safety conclusion")
+          add("- This audit does not run `setup.sh` and does not apply manual hooks.")
+          add("- Do not use the generic setup script against the current tree until the real `drivers/kernelsu` directory and its Makefile/Kconfig entries have a reviewed backup/removal plan.")
+          add("- Select manual vs Kprobe mode only after reviewing the pinned Legacy Kconfig and the exact handler definitions above.")
+          add("- Build and boot testing are still required; source matches alone do not prove runtime correctness.")
+
+          report = "\n".join(out) + "\n"
+          (O / "legacy-compatibility-report.md").write_text(report)
+          print(report)
+          PY
+
+      - name: Upload Legacy compatibility report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-X-KernelSU-Legacy-Compatibility
+          path: audit-output/
+          if-no-files-found: warn
+          retention-days: 7
