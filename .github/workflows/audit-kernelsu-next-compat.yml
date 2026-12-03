@@ -5,31 +5,25 @@
 
           REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
 
-          echo "Checking repository default branch..."
-
-          git ls-remote --symref "$REPO" HEAD
-
-          echo "Cloning official KernelSU Next repository..."
+          echo "Fetching KernelSU Next..."
 
           rm -rf kernelsu-next
 
-          git clone \
-            --depth=1 \
-            "$REPO" \
-            kernelsu-next
+          git clone --depth=1 "$REPO" kernelsu-next
 
-          echo "Checking downloaded source..."
+          echo "=== Downloaded revision ==="
 
           git -C kernelsu-next rev-parse HEAD \
             | tee audit-output/kernelsu-next-commit.txt
 
-          echo "Checking integration files..."
+          echo "=== Verify integration files ==="
 
           test -s kernelsu-next/kernel/setup.sh
 
           test -d kernelsu-next/kernel
 
-          echo "SUCCESS: KernelSU Next source downloaded."
+          echo "SUCCESS: KernelSU Next source downloaded"
 
-          echo "Repository revision:"
+          echo "=== Repository information ==="
+
           git -C kernelsu-next log -1 --oneline
