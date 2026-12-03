@@ -5,31 +5,31 @@
 
           REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
 
-          echo "Checking official legacy branch..."
+          echo "Checking repository default branch..."
 
-          git ls-remote --exit-code --heads \
-            "$REPO" refs/heads/legacy
+          git ls-remote --symref "$REPO" HEAD
 
-          echo "Cloning KernelSU Next Legacy..."
+          echo "Cloning official KernelSU Next repository..."
+
+          rm -rf kernelsu-next
 
           git clone \
             --depth=1 \
-            --single-branch \
-            --branch legacy \
             "$REPO" \
             kernelsu-next
 
-          echo "Checking source files..."
-
-          test -s kernelsu-next/kernel/setup.sh
-
-          echo "KernelSU Next Legacy revision:"
+          echo "Checking downloaded source..."
 
           git -C kernelsu-next rev-parse HEAD \
             | tee audit-output/kernelsu-next-commit.txt
 
-          echo "Checking integration directory..."
+          echo "Checking integration files..."
+
+          test -s kernelsu-next/kernel/setup.sh
 
           test -d kernelsu-next/kernel
 
-          echo "SUCCESS: KernelSU Next Legacy source fetched."
+          echo "SUCCESS: KernelSU Next source downloaded."
+
+          echo "Repository revision:"
+          git -C kernelsu-next log -1 --oneline
