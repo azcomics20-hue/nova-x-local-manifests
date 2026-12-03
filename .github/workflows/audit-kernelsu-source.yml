@@ -1,0 +1,44 @@
+name: NOVA X KernelSU Source Audit
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/audit-kernelsu-source.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 --filter=blob:none \
+            --no-checkout \
+            --single-branch \
+            --branch rethinking \
+            https://github.com/xiaomi-surya-devs/kernel_xiaomi_surya.git \
+            kernel-src
+
+      - name: Inspect KernelSU integration
+        run: |
+          cd kernel-src
+
+          echo "=== Kernel commit ==="
+          git rev-parse --short HEAD
+
+          echo "=== KernelSU source paths ==="
+          git ls-tree -r --name-only HEAD |
+            grep -Ei '(^|/)(KernelSU|kernelsu|ksu)(/|$)' |
+            head -n 120 || true
+
+          echo "=== KernelSU configuration definitions ==="
+          git grep -n -E \
+            'config KSU|KSU_TAMPER_SYSCALL_TABLE|KSU_LSM_SECURITY_HOOKS|KSU_KPROBE_HOOKS|KSU_KPROBES_HOOK|KSU_SYSCALL_TABLE_HOOK|KSU_MANUAL_HOOK' \
+            HEAD -- '*Kconfig' '*Makefile' '*.mk' || true
+
+          echo "=== KernelSU source audit completed ==="
