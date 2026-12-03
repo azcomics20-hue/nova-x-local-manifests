@@ -1,0 +1,131 @@
+name: NOVA X Kernel Development Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build NOVA X Surya Kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex build-essential \
+            libssl-dev libelf-dev libncurses-dev \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            python3 git wget xz-utils zip
+
+      - name: Clone NOVA X Kernel branch
+        run: |
+          git clone --depth=1 \
+            --single-branch \
+            --branch nova-x-kernelsu-next \
+            https://github.com/azcomics20-hue/kernel_xiaomi_surya_nova.git \
+            kernel-src
+
+          git -C kernel-src rev-parse HEAD \
+            | tee kernel-commit.txt
+
+      - name: Download Clang 21
+        run: |
+          mkdir -p toolchain
+
+          wget -q --show-progress \
+            https://github.com/Impqxr/aosp_clang_ci/releases/download/13289611/clang-13289611-linux-x86.tar.xz \
+            -O clang.tar.xz
+
+          tar -xf clang.tar.xz -C toolchain
+
+          CLANG_BIN="$(find "$PWD/toolchain" \
+            -type f -name clang -perm -111 \
+            -print -quit)"
+
+          test -n "$CLANG_BIN"
+          echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
+
+      - name: Configure Kernel
+        run: |
+          cd kernel-src
+
+          make O=out ARCH=arm64 surya_defconfig
+
+          cp out/.config out/surya-kernel.config
+
+      - name: Build Kernel
+        shell: bash
+        run: |
+          cd kernel-src
+          set -o pipefail
+
+          make -j2 \
+            O=out \
+            ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AS=llvm-as \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            2>&1 | tee kernel-build.log
+
+          test -s out/arch/arm64/boot/Image
+          test -s out/arch/arm64/boot/Image.gz
+          test -s out/arch/arm64/boot/dtb.img
+          test -s out/arch/arm64/boot/dtbo.img
+
+          echo "NOVA X Kernel build successful."
+
+      - name: Export build information
+        if: always()
+        run: |
+          {
+            echo "Device: POCO X3 NFC"
+            echo "Codename: surya"
+            echo "Branch: nova-x-kernelsu-next"
+            echo "Kernel commit: $(cat kernel-commit.txt 2>/dev/null || echo unavailable)"
+            echo "Build date: $(date -u)"
+          } > build-info.txt
+
+      - name: Generate checksums
+        if: success()
+        run: |
+          cd kernel-src/out
+
+          sha256sum \
+            arch/arm64/boot/Image \
+            arch/arm64/boot/Image.gz \
+            arch/arm64/boot/dtb.img \
+            arch/arm64/boot/dtbo.img \
+            surya-kernel.config \
+            > SHA256SUMS.txt
+
+      - name: Upload NOVA X Kernel artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-X-Kernel-Development-Baseline
+          path: |
+            kernel-src/out/arch/arm64/boot/Image*
+            kernel-src/out/arch/arm64/boot/dtb.img
+            kernel-src/out/arch/arm64/boot/dtbo.img
+            kernel-src/out/surya-kernel.config
+            kernel-src/kernel-build.log
+            kernel-commit.txt
+            build-info.txt
+            kernel-src/out/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 7
