@@ -1,0 +1,247 @@
+name: NOVA X Hook Mapping Audit
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "local_manifest.xml"
+      - ".github/workflows/nova-hook-mapping-audit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  hook-mapping:
+    name: Map KernelSU legacy hooks to KernelSU Next manual hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Prepare audit workspace
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p audit-output
+          printf '%s\n' \
+            'Read-only source audit. No kernel patches, integration, or flash images are produced.' \
+            > audit-output/README.txt
+
+      - name: Fetch exact POCO X3 NFC kernel baseline
+        shell: bash
+        env:
+          KERNEL_COMMIT: e9581fe386f913f8c46725af25dba22891c25f4e
+        run: |
+          set -Eeuo pipefail
+          git init kernel-src
+          git -C kernel-src remote add origin \
+            https://github.com/xiaomi-surya-devs/kernel_xiaomi_surya.git
+          git -C kernel-src fetch --depth=1 origin "$KERNEL_COMMIT"
+          git -C kernel-src checkout --detach FETCH_HEAD
+          test "$(git -C kernel-src rev-parse HEAD)" = "$KERNEL_COMMIT"
+          git -C kernel-src rev-parse HEAD > audit-output/kernel-commit.txt
+
+      - name: Fetch the already-audited KernelSU Next revision
+        shell: bash
+        env:
+          KSU_NEXT_COMMIT: 4db69eacf2c1993662997a6cdacd59c16ae9f56c
+        run: |
+          set -Eeuo pipefail
+          git init kernelsu-next
+          git -C kernelsu-next remote add origin \
+            https://github.com/KernelSU-Next/KernelSU-Next.git
+          git -C kernelsu-next fetch --depth=1 origin "$KSU_NEXT_COMMIT"
+          git -C kernelsu-next checkout --detach FETCH_HEAD
+          test "$(git -C kernelsu-next rev-parse HEAD)" = "$KSU_NEXT_COMMIT"
+          git -C kernelsu-next rev-parse HEAD > audit-output/kernelsu-next-commit.txt
+          test -s kernelsu-next/kernel/setup.sh
+
+      - name: Map the five documented manual hook locations
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+
+          KERNEL = Path("kernel-src")
+          NEXT = Path("kernelsu-next")
+          OUT = Path("audit-output")
+          report = [
+              "# NOVA X Hook Mapping Audit",
+              "",
+              "Read-only comparison of the POCO X3 NFC kernel baseline with the",
+              "five manual integration locations documented by KernelSU Next.",
+              "No source files were changed and no patch was applied.",
+              "",
+          ]
+
+          def git_rev(path):
+              return subprocess.check_output(
+                  ["git", "-C", str(path), "rev-parse", "HEAD"], text=True
+              ).strip()
+
+          report += [
+              "## Exact source revisions",
+              f"- Kernel: `{git_rev(KERNEL)}`",
+              f"- KernelSU Next: `{git_rev(NEXT)}`",
+              "",
+          ]
+
+          # Each tuple represents the official manual integration anchor and
+          # the corresponding KernelSU Next handler(s) shown in its patch examples.
+          targets = [
+              (
+                  "1. execve handling",
+                  "fs/exec.c",
+                  [r"\bdo_execve\s*\(", r"\bcompat_do_execve\s*\("],
+                  ["ksu_handle_execveat"],
+              ),
+              (
+                  "2. faccessat handling",
+                  "fs/open.c",
+                  [r"SYSCALL_DEFINE3\s*\(\s*faccessat\b"],
+                  ["ksu_handle_faccessat"],
+              ),
+              (
+                  "3. read handling",
+                  "fs/read_write.c",
+                  [r"SYSCALL_DEFINE3\s*\(\s*read\b", r"\bvfs_read\s*\("],
+                  ["ksu_vfs_read_hook", "ksu_handle_sys_read"],
+              ),
+              (
+                  "4. stat handling",
+                  "fs/stat.c",
+                  [r"SYSCALL_DEFINE4\s*\(\s*newfstatat\b", r"SYSCALL_DEFINE2\s*\(\s*newlstat\b"],
+                  ["ksu_handle_stat"],
+              ),
+              (
+                  "5. reboot handling",
+                  "kernel/reboot.c",
+                  [r"SYSCALL_DEFINE4\s*\(\s*reboot\b"],
+                  ["ksu_handle_sys_reboot"],
+              ),
+          ]
+
+          def matching_lines(path, patterns):
+              if not path.is_file():
+                  return [(0, "FILE NOT FOUND")]
+              found = []
+              for number, line in enumerate(
+                  path.read_text(errors="replace").splitlines(), 1
+              ):
+                  if any(re.search(pattern, line) for pattern in patterns):
+                      found.append((number, line.strip()))
+              return found
+
+          def symbol_hits(root, symbols, scope):
+              hits = []
+              scan_roots = [root / item for item in scope]
+              for base in scan_roots:
+                  if not base.exists():
+                      continue
+                  for path in base.rglob("*"):
+                      if path.suffix not in {".c", ".h"} or not path.is_file():
+                          continue
+                      try:
+                          lines = path.read_text(errors="replace").splitlines()
+                      except (OSError, UnicodeError):
+                          continue
+                      for number, line in enumerate(lines, 1):
+                          if any(re.search(rf"\b{re.escape(sym)}\b", line) for sym in symbols):
+                              hits.append((str(path.relative_to(root)), number, line.strip()))
+                              if len(hits) >= 120:
+                                  return hits
+              return hits
+
+          report += ["## Five documented manual-hook locations", ""]
+          all_handlers = []
+          for title, relpath, anchors, handlers in targets:
+              all_handlers.extend(handlers)
+              path = KERNEL / relpath
+              report.append(f"### {title} — `{relpath}`")
+              anchor_hits = matching_lines(path, anchors)
+              if anchor_hits:
+                  for number, text in anchor_hits:
+                      report.append(f"- Kernel anchor at line {number}: `{text}`")
+              else:
+                  report.append("- **No matching anchor found by this scan.**")
+              report.append("- KernelSU Next handler symbols:")
+              for handler in handlers:
+                  hits = symbol_hits(NEXT, [handler], ["kernel"])
+                  if hits:
+                      report.append(f"  - `{handler}`: found in KernelSU Next source")
+                      for file, number, text in hits[:6]:
+                          report.append(f"    - `{file}:{number}` `{text[:180]}`")
+                  else:
+                      report.append(f"  - `{handler}`: **not found in scanned KernelSU Next kernel C/H files**")
+              report.append("")
+
+          report += ["## Existing downstream KernelSU references", ""]
+          old_ksu_symbols = [
+              "ksu_handle_execveat",
+              "ksu_handle_faccessat",
+              "ksu_vfs_read_hook",
+              "ksu_handle_sys_read",
+              "ksu_handle_stat",
+              "ksu_handle_sys_reboot",
+              "ksu_sucompat_init",
+              "ksu_ksud_init",
+          ]
+          old_hits = symbol_hits(KERNEL, old_ksu_symbols, [
+              "drivers/kernelsu", "fs", "kernel", "security"
+          ])
+          if old_hits:
+              for file, number, text in old_hits:
+                  report.append(f"- `{file}:{number}` `{text[:180]}`")
+          else:
+              report.append("- No matching legacy hook symbols found in the scanned paths.")
+          report.append("")
+
+          old_dir = KERNEL / "drivers/kernelsu"
+          report += [
+              "## Integration collision check",
+              f"- `drivers/kernelsu` exists: `{old_dir.exists()}`",
+              f"- `drivers/kernelsu` is a symlink: `{old_dir.is_symlink()}`",
+              f"- `drivers/kernelsu` is a real directory: `{old_dir.is_dir() and not old_dir.is_symlink()}`",
+              "",
+          ]
+
+          # Read setup script text only. Never execute it in this audit.
+          setup = NEXT / "kernel/setup.sh"
+          setup_text = setup.read_text(errors="replace") if setup.is_file() else ""
+          setup_mentions = [
+              line.strip() for line in setup_text.splitlines()
+              if "kernelsu" in line.lower() or "symlink" in line.lower()
+          ]
+          report += ["## KernelSU Next setup-script notes", ""]
+          if setup_mentions:
+              report.extend(f"- `{line[:200]}`" for line in setup_mentions[:20])
+          else:
+              report.append("- No setup-script references extracted.")
+          report.append("")
+
+          report += [
+              "## Assessment and limitations",
+              "- This report maps source anchors and symbol references; it does not prove runtime hook correctness.",
+              "- Text matches do not prove that function signatures or call placement are compatible.",
+              "- KernelSU Next's documented manual route identifies these five kernel locations; exact patch placement must be reviewed against this kernel revision before any edit.",
+              "- The existing `drivers/kernelsu` directory is preserved; no cleanup, symlink creation, Kconfig edit, or Makefile edit was performed.",
+              "- Do not flash any artifact based on this audit alone.",
+              "",
+          ]
+
+          text = "\n".join(report)
+          (OUT / "hook-mapping-report.md").write_text(text + "\n")
+          print(text)
+          PY
+
+      - name: Upload hook mapping report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-X-Hook-Mapping-Report
+          path: audit-output/
+          if-no-files-found: warn
+          retention-days: 7
