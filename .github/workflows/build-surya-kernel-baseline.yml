@@ -2,75 +2,105 @@ name: NOVA X Baseline Kernel Build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-surya-kernel-baseline.yml'
+      - 'local_manifest.xml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: nova-x-surya-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-kernel:
+    name: Build POCO X3 NFC baseline kernel
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
+    env:
+      KERNEL_REPOSITORY: https://github.com/xiaomi-surya-devs/kernel_xiaomi_surya.git
+      KERNEL_BRANCH: rethinking
+      TOOLCHAIN_URL: https://github.com/Impqxr/aosp_clang_ci/releases/download/13289611/clang-13289611-linux-x86.tar.xz
+
     steps:
-      - name: Install dependencies
+      - name: Install build dependencies
+        shell: bash
         run: |
+          set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             bc bison flex build-essential \
             libssl-dev libelf-dev libncurses-dev \
-            gcc-aarch64-linux-gnu \
-            gcc-arm-linux-gnueabi \
-            python3 git wget xz-utils
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            python3 git wget curl xz-utils cpio rsync
 
-      - name: Clone POCO X3 kernel
+      - name: Clone kernel source
+        shell: bash
         run: |
-          git clone --depth=1 \
-            --branch rethinking \
-            https://github.com/xiaomi-surya-devs/kernel_xiaomi_surya.git \
-            kernel-src
+          set -euxo pipefail
+          git clone --depth=1 --single-branch \
+            --branch "$KERNEL_BRANCH" \
+            "$KERNEL_REPOSITORY" kernel-src
 
-      - name: Download Clang
+          {
+            echo "KERNEL_COMMIT=$(git -C kernel-src rev-parse HEAD)"
+            echo "KERNEL_SHORT_COMMIT=$(git -C kernel-src rev-parse --short HEAD)"
+          } >> "$GITHUB_ENV"
+
+          echo "Kernel branch: $KERNEL_BRANCH"
+          git -C kernel-src log -1 --oneline
+
+      - name: Download and prepare Clang toolchain
+        shell: bash
         run: |
-          mkdir -p kernel-src/clang
-          cd kernel-src
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/nova-clang"
+          wget --https-only --retry-connrefused --waitretry=2 \
+            --tries=5 --timeout=30 \
+            "$TOOLCHAIN_URL" \
+            -O "$RUNNER_TEMP/clang.tar.xz"
 
-          wget -q --show-progress \
-            https://github.com/Impqxr/aosp_clang_ci/releases/download/13289611/clang-13289611-linux-x86.tar.xz \
-            -O clang.tar.xz
+          test -s "$RUNNER_TEMP/clang.tar.xz"
+          tar -xf "$RUNNER_TEMP/clang.tar.xz" \
+            -C "$RUNNER_TEMP/nova-clang"
 
-          tar -xf clang.tar.xz -C clang
+          CLANG_BIN="$(find "$RUNNER_TEMP/nova-clang" \
+            -type f -name clang -perm -111 -print -quit)"
 
-          CLANG_BIN="$(find "$PWD/clang" \
-            -type f -name clang -perm -111 \
-            -print -quit)"
+          if [[ -z "$CLANG_BIN" ]]; then
+            echo "ERROR: clang executable was not found in the downloaded archive."
+            exit 1
+          fi
 
-          test -n "$CLANG_BIN"
-
-          echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
+          TOOLCHAIN_BIN="$(dirname "$CLANG_BIN")"
+          echo "$TOOLCHAIN_BIN" >> "$GITHUB_PATH"
+          echo "NOVA_CLANG_BIN=$TOOLCHAIN_BIN" >> "$GITHUB_ENV"
+          "$CLANG_BIN" --version
+          test -x "$TOOLCHAIN_BIN/ld.lld"
 
       - name: Generate kernel configuration
+        shell: bash
         run: |
+          set -euxo pipefail
           cd kernel-src
-
           make O=out ARCH=arm64 surya_defconfig
+          test -s out/.config
 
-          echo "=== Actual Kernel Configuration ==="
-
+          echo "=== Selected generated kernel options ==="
           grep -E \
-            'CONFIG_(HAVE_KPROBES|KPROBES|KRETPROBES|KPROBE_EVENTS|MODULES|KSU|KSU_LSM_SECURITY_HOOKS|KSU_KPROBES_KSUD|KSU_TAMPER_SYSCALL_TABLE)=' \
-            out/.config || true
-
-          echo "=== Disabled options ==="
-
-          grep -E \
-            '^# CONFIG_(KPROBES|KRETPROBES|KPROBE_EVENTS|MODULES|KSU_KPROBES_KSUD|KSU_TAMPER_SYSCALL_TABLE) is not set' \
+            '^(CONFIG_(HAVE_KPROBES|KPROBES|KRETPROBES|KPROBE_EVENTS|MODULES|KSU|KSU_LSM_SECURITY_HOOKS|KSU_KPROBES_KSUD|KSU_TAMPER_SYSCALL_TABLE)=|# CONFIG_(KPROBES|KRETPROBES|KPROBE_EVENTS|MODULES|KSU_KPROBES_KSUD|KSU_TAMPER_SYSCALL_TABLE) is not set)' \
             out/.config || true
 
       - name: Build baseline kernel
+        shell: bash
         run: |
+          set -euxo pipefail
           cd kernel-src
-
-          set -o pipefail
 
           make -j2 \
             O=out \
@@ -89,19 +119,101 @@ jobs:
             LLVM_IAS=1 \
             2>&1 | tee kernel-build.log
 
+          echo "=== Verify expected baseline outputs ==="
+          test -s out/arch/arm64/boot/Image
           test -s out/arch/arm64/boot/Image.gz
           test -s out/arch/arm64/boot/dtb.img
           test -s out/arch/arm64/boot/dtbo.img
+          echo "Baseline kernel outputs are present."
 
-          echo "NOVA X baseline kernel build successful."
+      # This step also runs after a failed build, so diagnostic files can be uploaded.
+      - name: Prepare visible diagnostic and build artifact bundle
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          BUNDLE="$GITHUB_WORKSPACE/nova-x-artifacts"
+          mkdir -p "$BUNDLE/boot" "$BUNDLE/diagnostics"
 
-      - name: Upload build artifacts
+          copy_if_present() {
+            local source="$1"
+            local destination="$2"
+            if [[ -s "$source" ]]; then
+              cp "$source" "$destination"
+              echo "Copied: $source"
+            else
+              echo "Not available: $source"
+            fi
+          }
+
+          copy_if_present \
+            kernel-src/out/arch/arm64/boot/Image \
+            "$BUNDLE/boot/Image"
+          copy_if_present \
+            kernel-src/out/arch/arm64/boot/Image.gz \
+            "$BUNDLE/boot/Image.gz"
+          copy_if_present \
+            kernel-src/out/arch/arm64/boot/dtb.img \
+            "$BUNDLE/boot/dtb.img"
+          copy_if_present \
+            kernel-src/out/arch/arm64/boot/dtbo.img \
+            "$BUNDLE/boot/dtbo.img"
+
+          # Rename the dotfile so artifact upload does not omit it as hidden.
+          copy_if_present \
+            kernel-src/out/.config \
+            "$BUNDLE/diagnostics/surya-kernel.config"
+          copy_if_present \
+            kernel-src/kernel-build.log \
+            "$BUNDLE/diagnostics/kernel-build.log"
+
+          {
+            echo "NOVA X Baseline Kernel Build"
+            echo "Build date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Repository: $KERNEL_REPOSITORY"
+            echo "Branch: $KERNEL_BRANCH"
+            echo "Commit: ${KERNEL_COMMIT:-unavailable}"
+            echo "GitHub run ID: $GITHUB_RUN_ID"
+            echo "GitHub run attempt: $GITHUB_RUN_ATTEMPT"
+            echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+            if command -v clang >/dev/null 2>&1; then
+              clang --version | head -n 1
+            else
+              echo "Clang: unavailable"
+            fi
+          } > "$BUNDLE/diagnostics/build-info.txt"
+
+          if find "$BUNDLE" -type f -print -quit | grep -q .; then
+            (cd "$BUNDLE" && find . -type f ! -name SHA256SUMS.txt -print0 \
+              | sort -z \
+              | xargs -0 -r sha256sum > SHA256SUMS.txt)
+          fi
+
+          echo "Artifact bundle prepared at: $BUNDLE"
+          find "$BUNDLE" -type f -printf '%P (%s bytes)\n' | sort
+
+      - name: Upload build and diagnostic artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NOVA-X-Surya-Baseline
-          path: |
-            kernel-src/out/arch/arm64/boot/Image*
-            kernel-src/out/arch/arm64/boot/dtb.img
-            kernel-src/out/arch/arm64/boot/dtbo.img
-            kernel-src/out/.config
-            kernel-src/kernel-build.log
+          name: NOVA-X-Surya-Baseline-${{ github.run_number }}
+          path: nova-x-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
+
+      - name: Write build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## NOVA X Baseline Kernel Build"
+            echo
+            echo "- Kernel repository: $KERNEL_REPOSITORY"
+            echo "- Branch: $KERNEL_BRANCH"
+            echo "- Commit: ${KERNEL_SHORT_COMMIT:-unavailable}"
+            echo "- Run: $GITHUB_RUN_ID"
+            echo
+            echo "The uploaded artifact contains visible filenames for kernel outputs and surya-kernel.config when those files were generated."
+            echo "A successful workflow does not by itself prove the kernel boots on a POCO X3 NFC."
+          } >> "$GITHUB_STEP_SUMMARY"
