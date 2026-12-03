@@ -1,0 +1,66 @@
+name: NOVA X Kernel Config Audit
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "local_manifest.xml"
+      - ".github/workflows/audit-kernel-config.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fetch POCO X3 NFC defconfig
+        run: |
+          curl -fL --retry 3 \
+          https://raw.githubusercontent.com/xiaomi-surya-devs/kernel_xiaomi_surya/rethinking/arch/arm64/configs/surya_defconfig \
+          -o surya_defconfig
+
+      - name: Inspect Kernel configuration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          config = Path("surya_defconfig").read_text().splitlines()
+
+          symbols = [
+              "CONFIG_HAVE_KPROBES",
+              "CONFIG_KPROBES",
+              "CONFIG_KPROBE_EVENTS",
+              "CONFIG_MODULES",
+              "CONFIG_KSU",
+              "CONFIG_KSU_LSM_SECURITY_HOOKS",
+              "CONFIG_KSU_KPROBE_HOOKS",
+          ]
+
+          for symbol in symbols:
+              value = next(
+                  (line.split("=", 1)[1]
+                   for line in config
+                   if line.startswith(symbol + "=")),
+                  None
+              )
+
+              disabled = any(
+                  line == f"# {symbol} is not set"
+                  for line in config
+              )
+
+              if value:
+                  status = value
+              elif disabled:
+                  status = "disabled"
+              else:
+                  status = "not explicitly set"
+
+              print(f"{symbol}: {status}")
+
+          print("\nNOVA X Kernel audit completed.")
+          print("Read-only inspection. No kernel modifications.")
+          PY
