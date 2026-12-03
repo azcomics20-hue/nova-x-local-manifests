@@ -1,0 +1,62 @@
+name: NOVA X Source Validator
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate XML Manifest
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate local manifest
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          import sys
+
+          file = Path("local_manifest.xml")
+
+          if not file.exists():
+              sys.exit("ERROR: local_manifest.xml not found")
+
+          try:
+              root = ET.parse(file).getroot()
+          except ET.ParseError as error:
+              sys.exit(f"ERROR: Invalid XML: {error}")
+
+          if root.tag != "manifest":
+              sys.exit("ERROR: Root element must be <manifest>")
+
+          projects = root.findall("project")
+
+          if not projects:
+              sys.exit("ERROR: No projects found")
+
+          paths = []
+
+          for project in projects:
+              name = project.get("name")
+              path = project.get("path")
+              if not name or not path:
+                  sys.exit("ERROR: Project missing name or path")
+
+              if path in paths:
+                  sys.exit(f"ERROR: Duplicate project path: {path}")
+
+              paths.append(path)
+
+          print(f"SUCCESS: Valid XML")
+          print(f"SUCCESS: Found {len(projects)} projects")
+          print("NOVA X manifest validation passed")
+          PY
